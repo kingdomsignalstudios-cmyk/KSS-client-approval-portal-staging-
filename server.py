@@ -38,6 +38,8 @@ class PGConnection:
         finally: self.raw.close()
     def execute(self, sql, params=()):
         return self.raw.execute(sql.replace("?", "%s"), params)
+    def executemany(self, sql, params_seq):
+        return self.raw.executemany(sql.replace("?", "%s"), params_seq)
     def executescript(self, sql):
         for statement in sql.split(";"):
             if statement.strip(): self.raw.execute(statement)

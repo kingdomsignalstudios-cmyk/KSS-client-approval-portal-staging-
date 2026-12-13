@@ -397,6 +397,8 @@ class Handler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(req,timeout=15) as response: channel_data=json.loads(response.read())
             items=channel_data.get("items") or []
             if not items: raise ValueError("No YouTube channel returned")
+            if len(items)!=1 or channel_data.get("nextPageToken") or (channel_data.get("pageInfo",{}).get("totalResults",1)>1):
+                self.redirect("/?youtube=multiple_channels"); return
             channel=items[0]; snippet=channel.get("snippet") or {}
             from cryptography.fernet import Fernet
             encrypted=Fernet(YOUTUBE_TOKEN_ENCRYPTION_KEY.encode()).encrypt(refresh_token.encode()).decode()

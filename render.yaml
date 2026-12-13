@@ -37,6 +37,16 @@ services:
         sync: false
       - key: SMTP_STARTTLS
         value: "0"
+      - key: YOUTUBE_CLIENT_ID
+        sync: false
+      - key: YOUTUBE_CLIENT_SECRET
+        sync: false
+      - key: YOUTUBE_TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: YOUTUBE_VIDEO_HOSTS
+        sync: false
+      - key: YOUTUBE_MAX_UPLOAD_MB
+        value: "512"
 
 databases:
   - name: kss-client-approval-staging-db

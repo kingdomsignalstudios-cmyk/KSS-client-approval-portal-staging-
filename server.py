@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kingdom Signal Studios Client Approval Portal MVP (v0.4.0)."""
 from __future__ import annotations
-import argparse, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, sys, time
+import argparse, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, sys, time, urllib.error, urllib.parse, urllib.request, http.client
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -20,6 +20,12 @@ CODE_MINUTES = int(os.environ.get("CODE_MINUTES", "10"))
 APP_SECRET = os.environ.get("PORTAL_SECRET", "")
 EXPECTED_ORIGIN = os.environ.get("PORTAL_ORIGIN", "").rstrip("/")
 SECURE_COOKIE = os.environ.get("PORTAL_SECURE_COOKIE", "1") != "0"
+YOUTUBE_CLIENT_ID = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
+YOUTUBE_CLIENT_SECRET = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
+YOUTUBE_TOKEN_ENCRYPTION_KEY = os.environ.get("YOUTUBE_TOKEN_ENCRYPTION_KEY", "").strip()
+YOUTUBE_VIDEO_HOSTS = {x.strip().lower() for x in os.environ.get("YOUTUBE_VIDEO_HOSTS", "").split(",") if x.strip()}
+YOUTUBE_MAX_UPLOAD_BYTES = int(os.environ.get("YOUTUBE_MAX_UPLOAD_MB", "512")) * 1024 * 1024
+YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload"
 PLATFORMS = ("YouTube", "Instagram", "Facebook", "TikTok", "X")
 STATUSES = {"approved": "Approved", "changes_requested": "Changes requested", "excluded": "Excluded"}
 
@@ -80,6 +86,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS post_platforms(post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE, platform TEXT NOT NULL, PRIMARY KEY(post_id, platform));
         CREATE TABLE IF NOT EXISTS current_decisions(post_id TEXT NOT NULL, platform TEXT NOT NULL, status TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', content_id TEXT NOT NULL, actor_email TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(post_id, platform), FOREIGN KEY(post_id, platform) REFERENCES post_platforms(post_id, platform) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS decision_events(id INTEGER PRIMARY KEY AUTOINCREMENT, post_id TEXT NOT NULL, platform TEXT NOT NULL, status TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', content_id TEXT NOT NULL, actor_email TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(post_id, platform) REFERENCES post_platforms(post_id, platform) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS youtube_connections(email TEXT PRIMARY KEY REFERENCES users(email) ON DELETE CASCADE, encrypted_refresh_token TEXT NOT NULL, channel_id TEXT NOT NULL, channel_title TEXT NOT NULL, scope TEXT NOT NULL, connected_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS oauth_states(state_hash TEXT PRIMARY KEY, email TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS youtube_uploads(post_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE, video_id TEXT NOT NULL, privacy TEXT NOT NULL, uploaded_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS events_created_idx ON decision_events(created_at DESC);
         """
         if DATABASE_URL:
@@ -123,9 +132,11 @@ def send_code(email, code):
             s.send_message(msg)
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "KSSPortal/0.5"
+    server_version = "KSSPortal/0.7"
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        message=fmt % args
+        message=re.sub(r'((?:GET|POST) )/oauth/youtube/callback[^ ]*',r'\1/oauth/youtube/callback',message)
+        sys.stderr.write("%s - %s\n" % (self.address_string(), message))
     def send_bytes(self, status, body, mime, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
@@ -162,7 +173,19 @@ class Handler(BaseHTTPRequestHandler):
             row=c.execute("SELECT u.email,u.role,u.display_name FROM sessions s JOIN users u ON u.email=s.email WHERE s.token_hash=? AND s.expires_at>?",(token_digest(token),int(time.time()))).fetchone()
             return dict(row) if row else None
     def do_GET(self):
-        path=urlparse(self.path).path
+        parsed=urlparse(self.path); path=parsed.path
+        if path=="/oauth/youtube/callback": self.youtube_callback(urllib.parse.parse_qs(parsed.query,keep_blank_values=True)); return
+        if path=="/oauth/youtube/connect":
+            u=self.user()
+            if not u: self.redirect("/?youtube=signin_required"); return
+            if u["role"]!="client": self.redirect("/?youtube=client_account_required"); return
+            if not self.youtube_configured(): self.redirect("/?youtube=not_configured"); return
+            state=secrets.token_urlsafe(32)
+            with db() as c:
+                c.execute("DELETE FROM oauth_states WHERE expires_at<=?",(int(time.time()),))
+                c.execute("INSERT INTO oauth_states(state_hash,email,expires_at) VALUES(?,?,?)",(token_digest(state),u["email"],int(time.time())+600))
+            params={"client_id":YOUTUBE_CLIENT_ID,"redirect_uri":self.youtube_redirect_uri(),"response_type":"code","scope":YOUTUBE_SCOPE,"access_type":"offline","include_granted_scopes":"true","prompt":"consent select_account","state":state}
+            self.redirect("https://accounts.google.com/o/oauth2/v2/auth?"+urllib.parse.urlencode(params)); return
         if path=="/":
             f=STATIC/"index.html"; self.send_bytes(200,f.read_bytes(),"text/html; charset=utf-8"); return
         if path.startswith("/static/"):
@@ -172,6 +195,12 @@ class Handler(BaseHTTPRequestHandler):
             if f.exists(): self.send_bytes(200,f.read_bytes(),{".js":"text/javascript; charset=utf-8",".css":"text/css; charset=utf-8",".png":"image/png"}[f.suffix]); return
         if path=="/api/me":
             u=self.user(); self.json(200,{"user":u}); return
+        if path=="/api/youtube/status":
+            u=self.user()
+            if not u: self.json(401,{"error":"Sign in required"}); return
+            if u["role"]!="client": self.json(403,{"error":"Client account required"}); return
+            with db() as c: row=c.execute("SELECT channel_id,channel_title,connected_at FROM youtube_connections WHERE email=?",(u["email"],)).fetchone()
+            self.json(200,{"configured":self.youtube_configured(),"connection":dict(row) if row else None}); return
         if path=="/api/posts":
             u=self.user()
             if not u: self.json(401,{"error":"Sign in required"}); return
@@ -191,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path=="/api/admin/clients":
                     rows=c.execute("SELECT u.email,u.display_name,u.created_at,COUNT(p.id) AS post_count FROM users u LEFT JOIN posts p ON p.client_email=u.email WHERE u.role='client' GROUP BY u.email ORDER BY u.email").fetchall()
                     self.json(200,{"clients":[dict(r) for r in rows]}); return
-                current=c.execute("SELECT cd.post_id,p.title,p.client_email,cd.platform,cd.status,cd.category,cd.note,cd.content_id,cd.actor_email,cd.updated_at,p.version,(SELECT COUNT(*) FROM decision_events e WHERE e.post_id=cd.post_id AND e.platform=cd.platform) AS event_count FROM current_decisions cd JOIN posts p ON p.id=cd.post_id ORDER BY cd.updated_at DESC").fetchall()
+                current=c.execute("SELECT cd.post_id,p.title,p.client_email,p.video_url,cd.platform,cd.status,cd.category,cd.note,cd.content_id,cd.actor_email,cd.updated_at,p.version,yu.video_id AS youtube_video_id,yu.privacy AS youtube_privacy,yc.channel_title AS youtube_channel,(SELECT COUNT(*) FROM decision_events e WHERE e.post_id=cd.post_id AND e.platform=cd.platform) AS event_count FROM current_decisions cd JOIN posts p ON p.id=cd.post_id LEFT JOIN youtube_uploads yu ON yu.post_id=cd.post_id AND cd.platform='YouTube' LEFT JOIN youtube_connections yc ON yc.email=p.client_email ORDER BY cd.updated_at DESC").fetchall()
                 events=c.execute("SELECT e.id,e.post_id,p.title,p.client_email,e.platform,e.status,e.category,e.note,e.content_id,e.actor_email,e.created_at,p.version FROM decision_events e JOIN posts p ON p.id=e.post_id ORDER BY e.created_at DESC LIMIT 100").fetchall()
             self.json(200,{"current":[dict(r) for r in current],"events":[dict(r) for r in events]}); return
         self.json(404,{"error":"Not found"})
@@ -244,6 +273,20 @@ class Handler(BaseHTTPRequestHandler):
                 if raw: c.execute("DELETE FROM sessions WHERE token_hash=?",(token_digest(raw),))
             flags="kss_portal=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"+("; Secure" if SECURE_COOKIE else "")
             self.json(200,{"ok":True},{"Set-Cookie":flags}); return
+        if path=="/api/youtube/disconnect":
+            u=self.user()
+            if not u: self.json(401,{"error":"Sign in required"}); return
+            if u["role"]!="client": self.json(403,{"error":"Client account required"}); return
+            with db() as c: row=c.execute("SELECT encrypted_refresh_token FROM youtube_connections WHERE email=?",(u["email"],)).fetchone()
+            if row and YOUTUBE_TOKEN_ENCRYPTION_KEY:
+                try:
+                    from cryptography.fernet import Fernet
+                    refresh=Fernet(YOUTUBE_TOKEN_ENCRYPTION_KEY.encode()).decrypt(row["encrypted_refresh_token"].encode()).decode()
+                    self.google_post("https://oauth2.googleapis.com/revoke",{"token":refresh})
+                except Exception:
+                    pass
+            with db() as c: c.execute("DELETE FROM youtube_connections WHERE email=?",(u["email"],))
+            self.json(200,{"ok":True}); return
         if path=="/api/admin/clients":
             u=self.user()
             if not u: self.json(401,{"error":"Sign in required"}); return
@@ -271,6 +314,35 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("INSERT INTO posts(id,client_email,title,caption,video_url,version,content_id,scheduled_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)",(pid,email,title,caption,video,version,cid,scheduled,now_iso()))
                 c.executemany("INSERT INTO post_platforms(post_id,platform) VALUES(?,?)",[(pid,x) for x in platforms])
             self.json(201,{"ok":True,"post_id":pid,"content_id":cid}); return
+        if path=="/api/admin/youtube/publish":
+            u=self.user()
+            if not u: self.json(401,{"error":"Sign in required"}); return
+            if u["role"]!="admin": self.json(403,{"error":"Team account required"}); return
+            post_id=str(data.get("post_id",""))[:80]; privacy=str(data.get("privacy","private"))
+            if privacy not in ("private","unlisted","public"): self.json(400,{"error":"Choose private, unlisted, or public visibility"}); return
+            if not self.youtube_configured(): self.json(503,{"error":"YouTube OAuth is not configured"}); return
+            with db() as c:
+                post=c.execute("SELECT p.id,p.title,p.caption,p.video_url,p.client_email,cd.status FROM posts p JOIN post_platforms pp ON pp.post_id=p.id AND pp.platform='YouTube' JOIN current_decisions cd ON cd.post_id=p.id AND cd.platform='YouTube' WHERE p.id=?",(post_id,)).fetchone()
+                if not post: self.json(404,{"error":"YouTube post not found"}); return
+                if post["status"]!="approved": self.json(409,{"error":"The client must approve this YouTube post before KSS can upload it"}); return
+                if not post["video_url"]: self.json(400,{"error":"This post has no video file link"}); return
+                if not YOUTUBE_VIDEO_HOSTS: self.json(503,{"error":"Configure YOUTUBE_VIDEO_HOSTS with the approved video-storage host before uploading"}); return
+                connection=c.execute("SELECT encrypted_refresh_token,channel_title FROM youtube_connections WHERE email=?",(post["client_email"],)).fetchone()
+                if not connection: self.json(409,{"error":"The client has not connected a YouTube channel"}); return
+                existing=c.execute("SELECT video_id,privacy,uploaded_at FROM youtube_uploads WHERE post_id=?",(post_id,)).fetchone()
+                if existing and existing["video_id"]!="PENDING": self.json(409,{"error":"This post was already uploaded", "video_id":existing["video_id"],"privacy":existing["privacy"]}); return
+                if existing and existing["video_id"]=="PENDING":
+                    if existing["uploaded_at"] < datetime.fromtimestamp(time.time()-600,timezone.utc).isoformat(timespec="seconds"):
+                        c.execute("DELETE FROM youtube_uploads WHERE post_id=? AND video_id='PENDING'",(post_id,))
+                    else: self.json(409,{"error":"An upload for this post is already in progress"}); return
+                c.execute("INSERT INTO youtube_uploads(post_id,video_id,privacy,uploaded_at) VALUES(?,?,?,?)",(post_id,"PENDING",privacy,now_iso()))
+            try:
+                result=self.upload_approved_youtube_post(post,connection,privacy)
+                with db() as c: c.execute("UPDATE youtube_uploads SET video_id=?,uploaded_at=? WHERE post_id=? AND video_id='PENDING'",(result["video_id"],now_iso(),post_id))
+                self.json(200,{"ok":True,"video_id":result["video_id"],"video_url":"https://www.youtube.com/watch?v="+result["video_id"],"privacy":privacy,"channel":connection["channel_title"]}); return
+            except Exception as e:
+                with db() as c: c.execute("DELETE FROM youtube_uploads WHERE post_id=? AND video_id='PENDING'",(post_id,))
+                self.json(502,{"error":str(e)[:240] or "YouTube upload failed"}); return
         if path=="/api/decisions":
             u=self.user()
             if not u: self.json(401,{"error":"Sign in required"}); return
@@ -292,6 +364,120 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("INSERT INTO decision_events(post_id,platform,status,category,note,content_id,actor_email,created_at) VALUES(?,?,?,?,?,?,?,?)",(post_id,platform,status,category,note,p["content_id"],u["email"],stamp))
             self.json(200,{"ok":True,"status":STATUSES[status],"saved_at":stamp}); return
         self.json(404,{"error":"Not found"})
+
+    @staticmethod
+    def youtube_configured():
+        if not (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_TOKEN_ENCRYPTION_KEY): return False
+        try:
+            from cryptography.fernet import Fernet
+            Fernet(YOUTUBE_TOKEN_ENCRYPTION_KEY.encode())
+            return True
+        except Exception: return False
+
+    def redirect(self, location):
+        self.send_response(303); self.send_header("Location",location); self.send_header("Cache-Control","no-store"); self.end_headers()
+
+    def youtube_redirect_uri(self):
+        origin=EXPECTED_ORIGIN or ("https://" if SECURE_COOKIE else "http://")+self.headers.get("Host","")
+        return origin+"/oauth/youtube/callback"
+
+    def youtube_callback(self, query):
+        if (query.get("error") or [""])[0]: self.redirect("/?youtube=denied"); return
+        state=(query.get("state") or [""])[0]; code=(query.get("code") or [""])[0]
+        if not state or not code or not self.youtube_configured(): self.redirect("/?youtube=invalid_callback"); return
+        with db() as c:
+            row=c.execute("SELECT email,expires_at FROM oauth_states WHERE state_hash=?",(token_digest(state),)).fetchone()
+            c.execute("DELETE FROM oauth_states WHERE state_hash=?",(token_digest(state),))
+        if not row or row["expires_at"]<int(time.time()): self.redirect("/?youtube=expired"); return
+        try:
+            token=self.google_post("https://oauth2.googleapis.com/token",{"code":code,"client_id":YOUTUBE_CLIENT_ID,"client_secret":YOUTUBE_CLIENT_SECRET,"redirect_uri":self.youtube_redirect_uri(),"grant_type":"authorization_code"})
+            access_token=token.get("access_token",""); refresh_token=token.get("refresh_token","")
+            if not access_token or not refresh_token: raise ValueError("Google did not return persistent tokens")
+            req=urllib.request.Request("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",headers={"Authorization":"Bearer "+access_token,"Accept":"application/json"})
+            with urllib.request.urlopen(req,timeout=15) as response: channel_data=json.loads(response.read())
+            items=channel_data.get("items") or []
+            if not items: raise ValueError("No YouTube channel returned")
+            if len(items)!=1 or channel_data.get("nextPageToken") or (channel_data.get("pageInfo",{}).get("totalResults",1)>1):
+                self.redirect("/?youtube=multiple_channels"); return
+            channel=items[0]; snippet=channel.get("snippet") or {}
+            from cryptography.fernet import Fernet
+            encrypted=Fernet(YOUTUBE_TOKEN_ENCRYPTION_KEY.encode()).encrypt(refresh_token.encode()).decode()
+            with db() as c:
+                c.execute("INSERT INTO youtube_connections(email,encrypted_refresh_token,channel_id,channel_title,scope,connected_at) VALUES(?,?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET encrypted_refresh_token=excluded.encrypted_refresh_token,channel_id=excluded.channel_id,channel_title=excluded.channel_title,scope=excluded.scope,connected_at=excluded.connected_at",(row["email"],encrypted,str(channel.get("id","")),str(snippet.get("title","YouTube channel"))[:200],YOUTUBE_SCOPE,now_iso()))
+            self.redirect("/?youtube=connected")
+        except Exception as e:
+            sys.stderr.write("YouTube OAuth callback failed: "+type(e).__name__+"\n")
+            self.redirect("/?youtube=connection_failed")
+
+    @staticmethod
+    def google_post(url, fields):
+        request=urllib.request.Request(url,data=urllib.parse.urlencode(fields).encode(),headers={"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json"},method="POST")
+        with urllib.request.urlopen(request,timeout=15) as response:
+            body=response.read()
+            return json.loads(body) if body else {}
+
+    def upload_approved_youtube_post(self, post, connection, privacy):
+        from cryptography.fernet import Fernet
+        url=post["video_url"]; parsed=urlparse(url); host=(parsed.hostname or "").lower()
+        if parsed.scheme!="https" or host not in YOUTUBE_VIDEO_HOSTS or parsed.username or parsed.password or parsed.fragment:
+            raise ValueError("Video URL must use HTTPS on the approved YOUTUBE_VIDEO_HOSTS list")
+        if not post["title"].strip() or len(post["title"].strip())>100:
+            raise ValueError("YouTube title must be 1–100 characters")
+        request=urllib.request.Request(url,headers={"User-Agent":"KSS-Portal/0.7","Accept":"video/*,application/octet-stream"})
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs): return None
+        opener=urllib.request.build_opener(NoRedirect)
+        import tempfile
+        size=0
+        with tempfile.TemporaryFile() as video:
+            try: response=opener.open(request,timeout=45)
+            except Exception as e: raise ValueError("Could not retrieve the approved video from its storage URL") from e
+            with response:
+                mime=response.headers.get_content_type()
+                if not (mime.startswith("video/") or mime=="application/octet-stream"):
+                    raise ValueError("The approved URL did not return a video file")
+                length=response.headers.get("Content-Length")
+                if length and int(length)>YOUTUBE_MAX_UPLOAD_BYTES: raise ValueError("Video exceeds YOUTUBE_MAX_UPLOAD_MB")
+                while True:
+                    chunk=response.read(1024*1024)
+                    if not chunk: break
+                    size+=len(chunk)
+                    if size>YOUTUBE_MAX_UPLOAD_BYTES: raise ValueError("Video exceeds YOUTUBE_MAX_UPLOAD_MB")
+                    video.write(chunk)
+            if size==0: raise ValueError("The approved video file is empty")
+            video.seek(0)
+            refresh=Fernet(YOUTUBE_TOKEN_ENCRYPTION_KEY.encode()).decrypt(connection["encrypted_refresh_token"].encode()).decode()
+            tokens=self.google_post("https://oauth2.googleapis.com/token",{"client_id":YOUTUBE_CLIENT_ID,"client_secret":YOUTUBE_CLIENT_SECRET,"refresh_token":refresh,"grant_type":"refresh_token"})
+            access=tokens.get("access_token","")
+            if not access: raise ValueError("Google did not issue a YouTube access token; reconnect the channel")
+            metadata={"snippet":{"title":post["title"].strip(),"description":post["caption"]},"status":{"privacyStatus":privacy,"selfDeclaredMadeForKids":False}}
+            query=urllib.parse.urlencode({"uploadType":"resumable","part":"snippet,status","notifySubscribers":"false"})
+            start=urllib.request.Request("https://youtube.googleapis.com/upload/youtube/v3/videos?"+query,data=json.dumps(metadata).encode(),headers={"Authorization":"Bearer "+access,"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Length":str(size),"X-Upload-Content-Type":mime,"Accept":"application/json"},method="POST")
+            try:
+                with urllib.request.urlopen(start,timeout=30) as response: upload_url=response.headers.get("Location")
+            except Exception as e: raise ValueError("YouTube did not start the upload") from e
+            if not upload_url or not upload_url.startswith("https://youtube.googleapis.com/"):
+                raise ValueError("YouTube returned an invalid upload endpoint")
+            endpoint=urlparse(upload_url)
+            if endpoint.hostname!="youtube.googleapis.com": raise ValueError("YouTube returned an invalid upload endpoint")
+            conn=http.client.HTTPSConnection(endpoint.hostname,timeout=180)
+            try:
+                target=endpoint.path+("?"+endpoint.query if endpoint.query else "")
+                conn.putrequest("PUT",target); conn.putheader("Authorization","Bearer "+access); conn.putheader("Content-Type",mime); conn.putheader("Content-Length",str(size)); conn.putheader("Accept","application/json"); conn.endheaders()
+                while True:
+                    chunk=video.read(1024*1024)
+                    if not chunk: break
+                    conn.send(chunk)
+                response=conn.getresponse(); body=response.read()
+                if response.status not in (200,201): raise ValueError("YouTube rejected the video upload (HTTP "+str(response.status)+")")
+                result=json.loads(body)
+            except Exception as e:
+                if isinstance(e,ValueError): raise
+                raise ValueError("YouTube video upload did not complete") from e
+            finally: conn.close()
+            video_id=str(result.get("id", ""))
+            if not video_id: raise ValueError("YouTube did not return a video ID")
+            return {"video_id":video_id}
 
 
 def cli():

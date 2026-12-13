@@ -13,3 +13,11 @@
 - Updated the team review query to use a correlated count supported by both SQLite and PostgreSQL.
 - Documented deployment, initial account creation, DNS, email setup, and the preview privacy limitation.
 
+
+# v0.7.0 — YouTube upload connection
+
+- Added per-client Google OAuth connection for YouTube channel identification and video uploads.
+- Encrypts refresh tokens at rest; clients can disconnect and revoke access.
+- Gates uploads on the client's YouTube approval, supports explicit private/unlisted/public visibility, and asks for confirmation before public publishing.
+- Streams approved video files from exact HTTPS host allowlists and prevents duplicate uploads.
+- Does not schedule uploads; proposed posting time remains informational.

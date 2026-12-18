@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Kingdom Signal Studios Client Approval Portal MVP (v0.4.0)."""
 from __future__ import annotations
+import threading
+import youtube_publishing as publishing
 import argparse, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, sys, time, urllib.error, urllib.parse, urllib.request, http.client
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -94,6 +96,7 @@ def init_db():
         if DATABASE_URL:
             schema = schema.replace("id INTEGER PRIMARY KEY AUTOINCREMENT", "id BIGSERIAL PRIMARY KEY")
         c.executescript(schema)
+        publishing.initialize(c, bool(DATABASE_URL))
 
 def normalized_email(s):
     s = str(s or "").strip().lower()
@@ -132,7 +135,7 @@ def send_code(email, code):
             s.send_message(msg)
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "KSSPortal/0.7"
+    server_version = "KSSPortal/0.8"
     def log_message(self, fmt, *args):
         message=fmt % args
         message=re.sub(r'((?:GET|POST) )/oauth/youtube/callback[^ ]*',r'\1/oauth/youtube/callback',message)
@@ -140,6 +143,7 @@ class Handler(BaseHTTPRequestHandler):
     def send_bytes(self, status, body, mime, extra=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
@@ -185,7 +189,8 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("DELETE FROM oauth_states WHERE expires_at<=?",(int(time.time()),))
                 c.execute("INSERT INTO oauth_states(state_hash,email,expires_at) VALUES(?,?,?)",(token_digest(state),u["email"],int(time.time())+600))
             params={"client_id":YOUTUBE_CLIENT_ID,"redirect_uri":self.youtube_redirect_uri(),"response_type":"code","scope":YOUTUBE_SCOPE,"access_type":"offline","include_granted_scopes":"true","prompt":"consent select_account","state":state}
-            self.redirect("https://accounts.google.com/o/oauth2/v2/auth?"+urllib.parse.urlencode(params)); return
+            cookie="kss_oauth_state="+state+"; Path=/oauth/youtube/callback; HttpOnly; SameSite=Lax; Max-Age=600"+("; Secure" if SECURE_COOKIE else "")
+            self.redirect("https://accounts.google.com/o/oauth2/v2/auth?"+urllib.parse.urlencode(params),{"Set-Cookie":cookie}); return
         if path=="/":
             f=STATIC/"index.html"; self.send_bytes(200,f.read_bytes(),"text/html; charset=utf-8"); return
         if path.startswith("/static/"):
@@ -200,7 +205,23 @@ class Handler(BaseHTTPRequestHandler):
             if not u: self.json(401,{"error":"Sign in required"}); return
             if u["role"]!="client": self.json(403,{"error":"Client account required"}); return
             with db() as c: row=c.execute("SELECT channel_id,channel_title,connected_at FROM youtube_connections WHERE email=?",(u["email"],)).fetchone()
-            self.json(200,{"configured":self.youtube_configured(),"connection":dict(row) if row else None}); return
+            self.json(200,{"configured":self.youtube_configured(),"publishing_enabled":publishing.ENABLED,"connection":dict(row) if row else None}); return
+        if path.startswith("/api/media/"):
+            u=self.user()
+            if not u: self.json(401,{"error":"Sign in required"}); return
+            post_id=path.removeprefix("/api/media/")
+            with db() as c:
+                row=c.execute("SELECT j.media FROM youtube_jobs j JOIN posts p ON p.id=j.post_id WHERE j.post_id=? AND (p.client_email=? OR ?='admin')",(post_id,u["email"],u["role"])).fetchone()
+                if not row: self.json(404,{"error":"Media not found"}); return
+                media=bytes(row["media"])
+            size=len(media); range_header=self.headers.get("Range","")
+            if range_header:
+                match=re.fullmatch(r"bytes=(\d+)-(\d*)",range_header)
+                if not match: self.json(416,{"error":"Invalid range"}); return
+                start=int(match.group(1)); end=min(int(match.group(2)) if match.group(2) else size-1,size-1)
+                if start>end or start>=size: self.json(416,{"error":"Invalid range"}); return
+                self.send_bytes(206,media[start:end+1],"video/mp4",{"Accept-Ranges":"bytes","Content-Range":f"bytes {start}-{end}/{size}"}); return
+            self.send_bytes(200,media,"video/mp4",{"Accept-Ranges":"bytes"}); return
         if path=="/api/posts":
             u=self.user()
             if not u: self.json(401,{"error":"Sign in required"}); return
@@ -210,8 +231,17 @@ class Handler(BaseHTTPRequestHandler):
                 out=[]
                 for p in posts:
                     platforms=c.execute("SELECT pp.platform,cd.status,cd.category,cd.note,cd.updated_at FROM post_platforms pp LEFT JOIN current_decisions cd ON cd.post_id=pp.post_id AND cd.platform=pp.platform WHERE pp.post_id=? ORDER BY pp.platform",(p["id"],)).fetchall()
-                    out.append({**dict(p),"platforms":[dict(x) for x in platforms]})
+                    out.append({**dict(p),"platforms":[dict(x) for x in platforms],"publication":publishing.details(c,p["id"])})
             self.json(200,{"posts":out}); return
+        if path=="/api/admin/youtube/jobs":
+            u=self.user()
+            if not u: self.json(401,{"error":"Sign in required"}); return
+            if u["role"]!="admin": self.json(403,{"error":"Team account required"}); return
+            with db() as c:
+                rows=c.execute("""SELECT j.post_id,p.title,j.channel_title,j.due_at,j.privacy,j.state,
+                    j.video_id,j.detail FROM youtube_jobs j JOIN posts p ON p.id=j.post_id
+                    ORDER BY j.due_at DESC LIMIT 100""").fetchall()
+            self.json(200,{"enabled":publishing.ENABLED,"jobs":[dict(r) for r in rows]}); return
         if path in ("/api/admin/reviews", "/api/admin/clients"):
             u=self.user()
             if not u: self.json(401,{"error":"Sign in required"}); return
@@ -227,6 +257,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.same_origin(): self.json(403,{"error":"Request origin rejected"}); return
         path=urlparse(self.path).path
+        if path=="/api/admin/youtube/prepare":
+            u=self.user()
+            if not u: self.json(401,{"error":"Sign in required"}); return
+            if u["role"]!="admin": self.json(403,{"error":"Team account required"}); return
+            query=urllib.parse.parse_qs(urlparse(self.path).query)
+            post_id=(query.get("post_id") or [""])[0][:80]
+            privacy=(query.get("privacy") or ["private"])[0]
+            try:
+                size=int(self.headers.get("Content-Length","0"))
+                if self.headers.get_content_type()!="video/mp4" or not 0<size<=publishing.MAX_MEDIA:
+                    raise ValueError("Upload an MP4 up to 64 MiB.")
+                media=self.rfile.read(size)
+                if len(media)!=size: raise ValueError("Incomplete upload.")
+                with db() as c: publishing.prepare(c,post_id,media,privacy,bool(DATABASE_URL),now_iso())
+                self.json(201,{"ok":True}); return
+            except ValueError as e: self.json(400,{"error":str(e)}); return
+        if path=="/api/admin/youtube/publish":
+            self.json(409,{"error":"Direct publishing is disabled. Prepare a new review with frozen publishing details."}); return
         data=self.body_json()
         if data is None: self.json(400,{"error":"Invalid request"}); return
         if path=="/api/request-code":
@@ -314,35 +362,6 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("INSERT INTO posts(id,client_email,title,caption,video_url,version,content_id,scheduled_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)",(pid,email,title,caption,video,version,cid,scheduled,now_iso()))
                 c.executemany("INSERT INTO post_platforms(post_id,platform) VALUES(?,?)",[(pid,x) for x in platforms])
             self.json(201,{"ok":True,"post_id":pid,"content_id":cid}); return
-        if path=="/api/admin/youtube/publish":
-            u=self.user()
-            if not u: self.json(401,{"error":"Sign in required"}); return
-            if u["role"]!="admin": self.json(403,{"error":"Team account required"}); return
-            post_id=str(data.get("post_id",""))[:80]; privacy=str(data.get("privacy","private"))
-            if privacy not in ("private","unlisted","public"): self.json(400,{"error":"Choose private, unlisted, or public visibility"}); return
-            if not self.youtube_configured(): self.json(503,{"error":"YouTube OAuth is not configured"}); return
-            with db() as c:
-                post=c.execute("SELECT p.id,p.title,p.caption,p.video_url,p.client_email,cd.status FROM posts p JOIN post_platforms pp ON pp.post_id=p.id AND pp.platform='YouTube' JOIN current_decisions cd ON cd.post_id=p.id AND cd.platform='YouTube' WHERE p.id=?",(post_id,)).fetchone()
-                if not post: self.json(404,{"error":"YouTube post not found"}); return
-                if post["status"]!="approved": self.json(409,{"error":"The client must approve this YouTube post before KSS can upload it"}); return
-                if not post["video_url"]: self.json(400,{"error":"This post has no video file link"}); return
-                if not YOUTUBE_VIDEO_HOSTS: self.json(503,{"error":"Configure YOUTUBE_VIDEO_HOSTS with the approved video-storage host before uploading"}); return
-                connection=c.execute("SELECT encrypted_refresh_token,channel_title FROM youtube_connections WHERE email=?",(post["client_email"],)).fetchone()
-                if not connection: self.json(409,{"error":"The client has not connected a YouTube channel"}); return
-                existing=c.execute("SELECT video_id,privacy,uploaded_at FROM youtube_uploads WHERE post_id=?",(post_id,)).fetchone()
-                if existing and existing["video_id"]!="PENDING": self.json(409,{"error":"This post was already uploaded", "video_id":existing["video_id"],"privacy":existing["privacy"]}); return
-                if existing and existing["video_id"]=="PENDING":
-                    if existing["uploaded_at"] < datetime.fromtimestamp(time.time()-600,timezone.utc).isoformat(timespec="seconds"):
-                        c.execute("DELETE FROM youtube_uploads WHERE post_id=? AND video_id='PENDING'",(post_id,))
-                    else: self.json(409,{"error":"An upload for this post is already in progress"}); return
-                c.execute("INSERT INTO youtube_uploads(post_id,video_id,privacy,uploaded_at) VALUES(?,?,?,?)",(post_id,"PENDING",privacy,now_iso()))
-            try:
-                result=self.upload_approved_youtube_post(post,connection,privacy)
-                with db() as c: c.execute("UPDATE youtube_uploads SET video_id=?,uploaded_at=? WHERE post_id=? AND video_id='PENDING'",(result["video_id"],now_iso(),post_id))
-                self.json(200,{"ok":True,"video_id":result["video_id"],"video_url":"https://www.youtube.com/watch?v="+result["video_id"],"privacy":privacy,"channel":connection["channel_title"]}); return
-            except Exception as e:
-                with db() as c: c.execute("DELETE FROM youtube_uploads WHERE post_id=? AND video_id='PENDING'",(post_id,))
-                self.json(502,{"error":str(e)[:240] or "YouTube upload failed"}); return
         if path=="/api/decisions":
             u=self.user()
             if not u: self.json(401,{"error":"Sign in required"}); return
@@ -354,12 +373,16 @@ class Handler(BaseHTTPRequestHandler):
             if status!="changes_requested": category=""; note=""
             stamp=now_iso()
             with db() as c:
+                if platform=="YouTube": publishing.lock_post(c,post_id,bool(DATABASE_URL))
                 p=c.execute("SELECT id,content_id FROM posts WHERE id=? AND client_email=?",(post_id,u["email"])).fetchone()
                 allowed=c.execute("SELECT 1 FROM post_platforms WHERE post_id=? AND platform=?",(post_id,platform)).fetchone()
                 if not p or not allowed: self.json(404,{"error":"Post or platform not found"}); return
                 old=c.execute("SELECT status,category,note,content_id FROM current_decisions WHERE post_id=? AND platform=?",(post_id,platform)).fetchone()
                 if old and old["status"]==status and old["category"]==category and old["note"]==note and old["content_id"]==p["content_id"]:
                     self.json(200,{"ok":True,"status":STATUSES[status],"duplicate":True,"message":"That exact decision was already saved."}); return
+                if platform=="YouTube":
+                    try: publishing.decide(c,post_id,status,stamp)
+                    except ValueError as e: self.json(409,{"error":str(e)}); return
                 c.execute("INSERT INTO current_decisions(post_id,platform,status,category,note,content_id,actor_email,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(post_id,platform) DO UPDATE SET status=excluded.status,category=excluded.category,note=excluded.note,content_id=excluded.content_id,actor_email=excluded.actor_email,updated_at=excluded.updated_at",(post_id,platform,status,category,note,p["content_id"],u["email"],stamp))
                 c.execute("INSERT INTO decision_events(post_id,platform,status,category,note,content_id,actor_email,created_at) VALUES(?,?,?,?,?,?,?,?)",(post_id,platform,status,category,note,p["content_id"],u["email"],stamp))
             self.json(200,{"ok":True,"status":STATUSES[status],"saved_at":stamp}); return
@@ -374,8 +397,10 @@ class Handler(BaseHTTPRequestHandler):
             return True
         except Exception: return False
 
-    def redirect(self, location):
-        self.send_response(303); self.send_header("Location",location); self.send_header("Cache-Control","no-store"); self.end_headers()
+    def redirect(self, location, extra=None):
+        self.send_response(303); self.send_header("Location",location); self.send_header("Cache-Control","no-store")
+        for k,v in (extra or {}).items(): self.send_header(k,v)
+        self.end_headers()
 
     def youtube_redirect_uri(self):
         origin=EXPECTED_ORIGIN or ("https://" if SECURE_COOKIE else "http://")+self.headers.get("Host","")
@@ -384,7 +409,9 @@ class Handler(BaseHTTPRequestHandler):
     def youtube_callback(self, query):
         if (query.get("error") or [""])[0]: self.redirect("/?youtube=denied"); return
         state=(query.get("state") or [""])[0]; code=(query.get("code") or [""])[0]
-        if not state or not code or not self.youtube_configured(): self.redirect("/?youtube=invalid_callback"); return
+        cookies=dict(part.strip().split("=",1) for part in self.headers.get("Cookie","").split(";") if "=" in part)
+        if not state or not code or not hmac.compare_digest(state,cookies.get("kss_oauth_state","")) or not self.youtube_configured():
+            self.redirect("/?youtube=invalid_callback"); return
         with db() as c:
             row=c.execute("SELECT email,expires_at FROM oauth_states WHERE state_hash=?",(token_digest(state),)).fetchone()
             c.execute("DELETE FROM oauth_states WHERE state_hash=?",(token_digest(state),))
@@ -513,5 +540,8 @@ if __name__=="__main__":
         if not secret_ready():
             raise SystemExit("Set PORTAL_SECRET to a random value of at least 32 characters before starting.")
         init_db()
+        stop=threading.Event()
+        threading.Thread(target=publishing.worker,args=(db,now_iso,stop),daemon=True).start()
         print(f"KSS Portal listening on {HOST}:{PORT}.")
         ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
+

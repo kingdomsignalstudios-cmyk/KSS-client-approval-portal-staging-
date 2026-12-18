@@ -43,6 +43,8 @@ services:
         sync: false
       - key: YOUTUBE_TOKEN_ENCRYPTION_KEY
         sync: false
+      - key: YOUTUBE_PUBLISH_ENABLED
+        value: "0"
       - key: YOUTUBE_VIDEO_HOSTS
         sync: false
       - key: YOUTUBE_MAX_UPLOAD_MB
@@ -53,3 +55,4 @@ databases:
     plan: basic-256mb
     databaseName: kss_portal_staging
     user: kss_portal_staging
+
